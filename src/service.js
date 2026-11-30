@@ -16,6 +16,7 @@ import {
   revise,
   getById,
   compare,
+  evaluateVersion,
   coverage,
   projectRound,
   latest,
@@ -63,13 +64,16 @@ function addEvidence(r, actor, doc, index, label, origin) {
   return id;
 }
 export function service(port, store) {
-  async function resources(room) {
+  async function resources(room, selectedIds) {
     const documents = new Map(),
       status = {},
       visible = new Set(),
       evidence = [];
+    const selected = selectedIds
+      ? room.evidence.filter((e) => selectedIds.has(e.id))
+      : room.evidence;
     const refs = [
-      ...new Map(room.evidence.map((e) => [e.kind + e.ref, e])).values(),
+      ...new Map(selected.map((e) => [e.kind + e.ref, e])).values(),
     ];
     for (let i = 0; i < refs.length; i += 3) {
       await Promise.all(
@@ -85,7 +89,7 @@ export function service(port, store) {
         }),
       );
     }
-    for (const e of room.evidence) {
+    for (const e of selected) {
       const d = documents.get(e.kind + e.ref);
       status[e.id] = d
         ? d.version === e.version && d.passages[e.index] === e.passage
@@ -132,17 +136,60 @@ export function service(port, store) {
         ),
       ),
       round = rounds.at(-1);
+    // A version can appear in several rounds. Reuse checks within this caller's view only.
+    const evaluations = new Map();
+    function checkedVersion(id, version) {
+      if (!evaluations.has(version))
+        evaluations.set(
+          version,
+          evaluateVersion(id, version, r.criteria, status),
+        );
+      return evaluations.get(version);
+    }
+    let previous;
     for (const past of rounds.filter((x) => x.revealed)) {
-      const assessed = past.versions.map(({ id, number }) => ({
-        id,
-        versions: [
+      const checked = past.versions.map(({ id, number }) =>
+        checkedVersion(
+          id,
           getById(r.alternatives, id).versions.find((v) => v.number === number),
-        ],
-      }));
-      const checked = compare(
-        { criteria: r.criteria, alternatives: assessed },
-        status,
+        ),
       );
+      if (previous) {
+        past.changes = [];
+        for (const after of checked) {
+          const before = previous.checked.find((a) => a.id === after.id);
+          if (!before || before.version === after.version) continue;
+          const measures = after.cells.flatMap((cell, i) => {
+            const prior = before.cells[i];
+            if (
+              cell.actual == null ||
+              prior.actual == null ||
+              prior.actual === cell.actual
+            )
+              return [];
+            return [
+              {
+                criterion: cell.criterion,
+                before: prior.actual,
+                after: cell.actual,
+                unit: cell.unit,
+                limit: cell.limit,
+              },
+            ];
+          });
+          past.changes.push({
+            id: after.id,
+            name: after.name,
+            fromRound: previous.number,
+            fromVersion: before.version,
+            toVersion: after.version,
+            fromOutcome: before.feasibility,
+            toOutcome: after.feasibility,
+            measures,
+          });
+        }
+      }
+      previous = { number: past.number, checked };
       const visibleReviews = past.reviews.filter((v) => !v.restricted);
       if (visibleReviews.length !== past.reviews.length) continue;
       if (past.evidenceIds.every((id) => status[id] === "Current"))
@@ -248,7 +295,7 @@ export function service(port, store) {
       alternatives,
       rounds,
       round,
-      evaluation: compare(r, status),
+      evaluation: r.alternatives.map((a) => checkedVersion(a.id, latest(a))),
       coverage: round?.revealed
         ? coverage(
             evidence.filter(
@@ -272,8 +319,6 @@ export function service(port, store) {
       pid = integerId.parse(String(ctx.project)),
       project = await port.project(pid);
     requireThat(String(project.id) === pid, "Cannot access the project.");
-    if (["linked", "work", "seed", "repairLinks"].includes(action))
-      ctx.origin = await port.siteOrigin();
     const dir = "directory-" + pid;
     if (action === "list") {
       const row = await store.load(dir);
@@ -321,7 +366,16 @@ export function service(port, store) {
             name: name + " (example)",
             role: "Contributor",
           }))
-        : d.participants;
+        : z
+            .array(
+              z.object({
+                id: key,
+                role: z.enum(["Contributor", "Approver", "Informed"]),
+              }),
+            )
+            .max(11)
+            .default([])
+            .parse(d.participants);
       if (!sample)
         for (const p of participants || []) {
           requireThat(
@@ -405,6 +459,28 @@ export function service(port, store) {
         project: project.key,
       };
     if (action === "inspect") return port.source(refSchema.parse(d.ref));
+    if (action === "inspectEvidence") {
+      const target = getById(r.evidence, key.parse(d.id));
+      const ids = new Set(
+        r.evidence
+          .filter(
+            (e) =>
+              e.kind === target.kind &&
+              e.ref === target.ref &&
+              e.version === target.version,
+          )
+          .map((e) => e.id),
+      );
+      const { evidence } = await resources(r, ids);
+      const selected = getById(evidence, target.id);
+      return {
+        selected,
+        related:
+          selected.status === "Unavailable"
+            ? []
+            : evidence.filter((e) => e.id !== target.id),
+      };
+    }
     const receiptKey = (token) =>
       "discovery-" + hash([actor, roomKey, z.uuid().parse(token)].join("|"));
     async function withOrigin(result) {
@@ -419,7 +495,7 @@ export function service(port, store) {
       return withOrigin(await port.pages(integerId.parse(d.space)));
     if (action === "linked") {
       const parent = refSchema.parse({ kind: "jira", id: d.id });
-      const result = await port.linked(parent.id, ctx.origin);
+      const result = await port.linked(parent.id, await port.siteOrigin());
       const receipt = d.receipt
         ? await store.cacheRead(receiptKey(d.receipt))
         : null;
@@ -436,15 +512,28 @@ export function service(port, store) {
       let result;
       // Cache only provenance receipts. Displayed candidate titles always come from a fresh user-authorized read.
       if (mode === "graph") {
-        await store.meter("graph", 36);
+        try {
+          await store.meter("graph", 36);
+        } catch (error) {
+          if (error.code !== "GRAPH_LIMIT") throw error;
+          return withOrigin({
+            ...(await port.search(pid)),
+            why: "This installation has used its monthly Graph allowance. Showing recent work from Jira.",
+          });
+        }
         result = await port.discover(pid, ctx.cloud, cursor);
       } else result = await port.search(pid, cursor);
       return withOrigin(result);
     }
     writer(r, actor);
     const nonce = z.uuid().parse(d.request);
+    const seedProgress = (revision) => ({
+      saved: true,
+      revision,
+      remaining: r.setup ? r.setup.steps.length - r.setup.index : 0,
+    });
     if (r.operations.some((o) => o.nonce === nonce && o.actor === actor))
-      return { saved: true };
+      return action === "seed" ? seedProgress(row.revision) : { saved: true };
     requireThat(
       d.revision === row.revision ||
         (action === "assessment" &&
@@ -471,8 +560,9 @@ export function service(port, store) {
     if (action === "seed") {
       driver(r, actor);
       requireThat(r.setup, "The example has already been prepared.");
-      await seedStep(r, actor, ctx, roomKey, pid);
-      return save();
+      await seedStep(r, actor, roomKey, pid);
+      await save();
+      return seedProgress(row.revision + 1);
     }
     requireThat(!r.setup, "Finish creating the example records first.");
     if (action === "evidence") {
@@ -504,7 +594,6 @@ export function service(port, store) {
       action === "bound" ||
       action === "revise"
     ) {
-      const { status } = await resources(r);
       const measures =
         action === "criterion"
           ? d.bounds
@@ -512,8 +601,15 @@ export function service(port, store) {
             ? [d.bound]
             : d.claims?.flatMap((c) => c.parts);
       requireThat(
-        Array.isArray(measures) &&
-          measures.every((p) => status[p.evidence] === "Current"),
+        Array.isArray(measures),
+        "Choose the measurements to confirm.",
+      );
+      const { status } = await resources(
+        r,
+        new Set(measures.map((p) => p.evidence)),
+      );
+      requireThat(
+        measures.every((p) => status[p.evidence] === "Current"),
         "Select current accessible evidence.",
       );
       if (action === "criterion") addCriterion(r, actor, d);
@@ -521,9 +617,10 @@ export function service(port, store) {
       else revise(r, actor, d, stamp());
     } else if (action === "start") start(r, actor, stamp());
     else if (action === "assessment") {
-      const { visible } = await resources(r);
+      const considered = z.array(key).max(32).parse(d.considered);
+      const { visible } = await resources(r, new Set(considered));
       requireThat(
-        d.considered.every((id) => visible.has(id)),
+        considered.every((id) => visible.has(id)),
         "Select visible evidence.",
       );
       assess(r, actor, d, stamp());
@@ -547,7 +644,7 @@ export function service(port, store) {
       driver(r, actor);
       requireThat(!r.record, "This decision is approved.");
       const c = getById(r.concerns, d.id);
-      const { status } = await resources(r);
+      const { status } = await resources(r, new Set([d.evidence]));
       requireThat(status[d.evidence] === "Current", "Select a current source.");
       Object.assign(c, {
         status: "Reviewed",
@@ -581,7 +678,8 @@ export function service(port, store) {
           () => port.createIssue(fields),
           hash(JSON.stringify(fields) + String(related || "")),
         );
-        if (related) await port.linkWork(issue.id, related, ctx.origin);
+        if (related)
+          await port.linkWork(issue.id, related, await port.siteOrigin());
         c.issue = String(issue.id);
         if (related) c.related = related;
       }
@@ -641,9 +739,10 @@ export function service(port, store) {
           .map((e) => e.ref),
       );
       if (r.revisionPage) pages.add(r.revisionPage);
-      for (const id of pages) await port.linkPage(r.anchor, id, ctx.origin);
+      const origin = await port.siteOrigin();
+      for (const id of pages) await port.linkPage(r.anchor, id, origin);
       for (const c of r.concerns.filter((c) => c.issue))
-        await port.linkWork(c.issue, c.related || r.anchor, ctx.origin);
+        await port.linkWork(c.issue, c.related || r.anchor, origin);
       r.siteLinksVerified = true;
     } else if (action === "sampleRevision") {
       driver(r, actor);
@@ -688,12 +787,11 @@ export function service(port, store) {
     await store.commit([[k, rev + 1, { id: String(result.id), signature }]]);
     return result;
   }
-  async function seedStep(r, actor, ctx, roomKey, pid) {
+  async function seedStep(r, actor, roomKey, pid) {
     const s = r.setup,
       example = examples[r.example],
       step = s.steps[s.index],
-      storageKey = roomKey + "-" + step,
-      origin = ctx.origin;
+      storageKey = roomKey + "-" + step;
     if (step === "issue") {
       const fields = {
         project: { id: pid },
@@ -731,9 +829,10 @@ export function service(port, store) {
           ).id,
         ),
       );
-    } else if (step.startsWith("link"))
-      await port.linkPage(s.issue, s.pages[Number(step.slice(4))], origin);
-    else {
+    } else if (step.startsWith("link")) {
+      s.origin ||= await port.siteOrigin();
+      await port.linkPage(s.issue, s.pages[Number(step.slice(4))], s.origin);
+    } else {
       const ids = [];
       for (const [i, page] of s.pages.entries()) {
         if (r.example === "launch" && i === 4) {

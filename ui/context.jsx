@@ -133,6 +133,7 @@ export function Options({ options }) {
       <Field label="Jira work type">
         <select
           name="issueType"
+          key={options.types.length ? "loaded" : "loading"}
           required
           defaultValue={
             options.types.find((t) => !t.subtask && t.name === "Task")?.id || ""
@@ -308,6 +309,68 @@ export function Discovery({ r, call, send, options, editable = true }) {
     </>
   );
 }
+const amountFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 6,
+});
+function displayMeasure(value, unit) {
+  if (typeof value !== "number") return String(value);
+  return amountFormat.format(value) + " " + unit;
+}
+function ReviewedChanges({ room, round, inspect }) {
+  return round.changes.map((change) => {
+    const version = room.alternatives
+      .find((a) => a.id === change.id)
+      .versions.find((v) => v.number === change.toVersion);
+    return (
+      <article className="reviewChange" key={change.id}>
+        <h3>{change.name}</h3>
+        <div className="changeOutcomes">
+          <span>
+            v{change.fromVersion} <Status value={change.fromOutcome} />
+          </span>
+          <span aria-hidden="true">→</span>
+          <span>
+            v{change.toVersion} <Status value={change.toOutcome} />
+          </span>
+        </div>
+        <p>{version.change}</p>
+        {change.measures.map((m) => {
+          const criterion = room.criteria.find((c) => c.id === m.criterion);
+          const claim = version.claims.find((c) => c.criterion === m.criterion);
+          return (
+            <div className="measureChange" key={m.criterion}>
+              <strong>{criterion.name}</strong>
+              <p>
+                {displayMeasure(m.before, m.unit)} →{" "}
+                <b>{displayMeasure(m.after, m.unit)}</b> ·{" "}
+                {criterion.operator === "<="
+                  ? "Maximum"
+                  : criterion.operator === ">="
+                    ? "Minimum"
+                    : "Required"}{" "}
+                {displayMeasure(m.limit, m.unit)}
+              </p>
+              {claim.parts.map((part, i) => {
+                const source = room.evidence.find(
+                  (e) => e.id === part.evidence,
+                );
+                return (
+                  <Btn className="text" key={i} onClick={() => inspect(source)}>
+                    {part.label
+                      ? part.label +
+                        " · " +
+                        displayMeasure(part.value, part.unit)
+                      : source.label}
+                  </Btn>
+                );
+              })}
+            </div>
+          );
+        })}
+      </article>
+    );
+  });
+}
 export function MapView({ r, inspect }) {
   const [selectedRound, selectRound] = useState(0);
   const revealed = r.rounds.filter((x) => x.revealed);
@@ -338,22 +401,59 @@ export function MapView({ r, inspect }) {
   const focus =
     round.focus && rows.find(({ e }) => e.id === round.focus.evidence)?.e;
   const groups = reviewFindings(reviews);
+  const changed = !!round.changes?.length;
+  const restricted = new Set(
+    round.reviews.filter((v) => v.restricted).map((v) => v.actor),
+  );
+  const missing = new Set(round.missing);
+  const singleCount = rows.filter((x) => x.refs.length === 1).length;
   return (
     <>
+      <div className="sectionHead mapHeading">
+        <h2>Blindspot Map</h2>
+        <label className="roundChoice">
+          Review round
+          <select
+            aria-label="Revealed round"
+            value={round.number}
+            onChange={(e) => selectRound(Number(e.target.value))}
+          >
+            {revealed.map((x) => (
+              <option key={x.number} value={x.number}>
+                Round {x.number}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       <section className="revealLead">
         <div>
-          <p className="kicker">Revealed round {round.number}</p>
+          <p className="kicker">
+            {round.submitted} of {round.expected.length} contributions submitted
+          </p>
           <h2>
-            {focus
-              ? "Only " +
-                cols
-                  .find((p) => p.id === round.focus.actor)
-                  ?.name.replace(" (example)", "") +
-                " cited this limit."
-              : rows.filter((x) => x.refs.length === 1).length +
-                " passages had a single recorded reference."}
+            {changed
+              ? "What changed in round " + round.number + "?"
+              : focus
+                ? "Only " +
+                  cols
+                    .find((p) => p.id === round.focus.actor)
+                    ?.name.replace(" (example)", "") +
+                  " cited this limit."
+                : singleCount +
+                  (singleCount === 1 ? " passage has" : " passages have") +
+                  " one visible reference."}
           </h2>
-          {focus && (
+          {changed && (
+            <>
+              <p>Reviewed versions, checked against current criteria.</p>
+              <ReviewedChanges room={r} round={round} inspect={inspect} />
+              <Btn onClick={() => selectRound(round.changes[0].fromRound)}>
+                Review round {round.changes[0].fromRound}
+              </Btn>
+            </>
+          )}
+          {!changed && focus && (
             <div className="focusEvidence">
               <Btn onClick={() => inspect(focus)}>{focus.passage}</Btn>
               <p>
@@ -368,48 +468,31 @@ export function MapView({ r, inspect }) {
               </p>
             </div>
           )}
-          <p>
-            {blocked != null
-              ? blocked +
-                " of " +
-                round.versions.length +
-                " alternatives breached a confirmed hard constraint at reveal."
-              : round.blockedRechecked != null
-                ? round.blockedRechecked +
+          {!changed && (
+            <p>
+              {blocked != null
+                ? blocked +
                   " of " +
                   round.versions.length +
-                  " reviewed alternatives breach a hard constraint when rechecked against current criteria."
-                : "Inspect the alternative comparison for the current constraint checks."}
-          </p>
-        </div>
-        <div className="signal" aria-hidden="true">
-          {rows.slice(0, 12).map(({ e, refs }) => (
-            <i
-              key={e.id}
-              style={{ height: 18 + Math.min(refs.length, 8) * 12 + "px" }}
-            />
-          ))}
+                  " alternatives breached a confirmed hard constraint at reveal."
+                : round.blockedRechecked != null
+                  ? round.blockedRechecked +
+                    " of " +
+                    round.versions.length +
+                    " reviewed alternatives breach a hard constraint when rechecked against current criteria."
+                  : "Inspect the alternative comparison for the current constraint checks."}
+            </p>
+          )}
         </div>
       </section>
       <div className="sectionHead">
         <div>
-          <h2>Blindspot Map</h2>
+          <h3>Evidence by participant</h3>
           <p>
             Recorded consideration in round {round.number}. Select a passage to
             inspect its source.
           </p>
         </div>
-        <select
-          aria-label="Revealed round"
-          value={round.number}
-          onChange={(e) => selectRound(Number(e.target.value))}
-        >
-          {revealed.map((x) => (
-            <option key={x.number} value={x.number}>
-              Round {x.number}
-            </option>
-          ))}
-        </select>
         <select
           aria-label="Filter evidence coverage"
           value={filter}
@@ -420,7 +503,10 @@ export function MapView({ r, inspect }) {
         </select>
       </div>
       <div className="tableScroll">
-        <table className="matrix">
+        <table
+          className="matrix"
+          aria-label={"Evidence references in round " + round.number}
+        >
           <thead>
             <tr>
               <th>Evidence</th>
@@ -434,8 +520,11 @@ export function MapView({ r, inspect }) {
             {rows
               .filter((x) => filter === "all" || x.refs.length < 2)
               .map(({ e, refs }) => (
-                <tr key={e.id}>
-                  <th>
+                <tr
+                  key={e.id}
+                  className={focus?.id === e.id ? "focusRow" : undefined}
+                >
+                  <th scope="row">
                     <Btn onClick={() => inspect(e)}>{e.label}</Btn>
                     <small className="matrixPassage">
                       {e.passage.length > 96
@@ -445,16 +534,32 @@ export function MapView({ r, inspect }) {
                   </th>
                   {cols.map((p) => (
                     <td key={p.id}>
-                      <span
-                        className={refs.includes(p.id) ? "dot on" : "dot"}
-                        aria-label={
-                          refs.includes(p.id)
-                            ? "Referenced"
-                            : "No recorded consideration"
-                        }
-                      >
-                        {refs.includes(p.id) ? "●" : "·"}
-                      </span>
+                      {missing.has(p.id) ? (
+                        <span
+                          className="mutedCell"
+                          aria-label="Missing submission"
+                        >
+                          —
+                        </span>
+                      ) : restricted.has(p.id) ? (
+                        <span
+                          className="mutedCell"
+                          aria-label="Restricted assessment"
+                        >
+                          ◇
+                        </span>
+                      ) : (
+                        <span
+                          className={refs.includes(p.id) ? "dot on" : "dot"}
+                          aria-label={
+                            refs.includes(p.id)
+                              ? "Referenced"
+                              : "No recorded consideration"
+                          }
+                        >
+                          {refs.includes(p.id) ? "●" : "·"}
+                        </span>
+                      )}
                     </td>
                   ))}
                   <td>{refs.length}</td>
@@ -465,6 +570,8 @@ export function MapView({ r, inspect }) {
       </div>
       <p className="legend">
         ● Referenced &nbsp; · No recorded consideration.{" "}
+        {missing.size > 0 && " — Missing submission."}{" "}
+        {restricted.size > 0 && " ◇ Restricted assessment."}{" "}
         {round.reviews.some((v) => v.restricted)
           ? "Restricted assessments omitted from coverage."
           : ""}

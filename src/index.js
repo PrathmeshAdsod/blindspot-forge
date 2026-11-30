@@ -77,6 +77,9 @@ export async function brief(payload, context) {
       evidence: r.evidence.find((e) => e.id === c.id)?.label,
       references: c.actors.length,
     })),
+    coverageScope:
+      "References from submitted assessments visible to the caller",
+    reviewedChanges: r.round?.revealed ? r.round.changes || [] : [],
     revealed: r.round?.revealed || false,
     missingContributions: r.round?.revealed
       ? r.round.missing.length

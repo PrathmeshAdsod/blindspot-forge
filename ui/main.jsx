@@ -1,9 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, router } from "@forge/bridge";
-import "@fontsource/dm-sans/400.css";
-import "@fontsource/dm-sans/600.css";
-import "@fontsource/instrument-serif/400.css";
 import "./style.css";
 import {
   Field,
@@ -173,17 +170,22 @@ function App() {
     if (seedLock.current) return;
     seedLock.current = true;
     try {
-      let r = initial || (await open(n));
-      for (let i = 0; r?.setup && i < 15; i++) {
+      const r = initial || (await open(n));
+      if (!r?.setup) return;
+      let revision = r.revision;
+      for (let i = 0; i < r.setup.remaining; i++) {
         const out = await call("seed", {
           number: n,
-          revision: r.revision,
+          revision,
           request: crypto.randomUUID(),
         });
-        if (!out) break;
-        r = await open(n, false);
+        if (!out) return;
+        if (!out.remaining) break;
+        revision = out.revision;
+        U({ ...r, revision, setup: { remaining: out.remaining } });
       }
-      if (r && !r.setup) {
+      const ready = await open(n, false);
+      if (ready && !ready.setup) {
         T("Independent review");
         G("Example source records and labeled assessments are ready.");
       }
@@ -203,7 +205,14 @@ function App() {
     approver = r?.approver === r?.actor,
     writer = r && r.people.find((p) => p.id === r.actor)?.role !== "Informed";
   const show = (name, item) => () => dialog(name, item);
-  const inspect = (e) => dialog("inspect", e);
+  const inspect = async (e) => {
+    dialog("inspect");
+    const result = await call("inspectEvidence", {
+      number: r.number,
+      id: e.id,
+    });
+    if (result) S({ ...result.selected, related: result.related });
+  };
   const notice = (
     <>
       {error && (
@@ -276,6 +285,7 @@ function App() {
               <button
                 className="roomRow"
                 key={x.number}
+                disabled={busy}
                 onClick={() => open(x.number)}
               >
                 <span>Room {x.number}</span>
@@ -621,13 +631,26 @@ function App() {
                 {selection.passage && (
                   <>
                     <blockquote>{selection.passage}</blockquote>
+                    {selection.related.length > 0 && (
+                      <details className="sourceContext">
+                        <summary>
+                          Other captured passages from this revision (
+                          {selection.related.length})
+                        </summary>
+                        {selection.related.map((e) => (
+                          <blockquote key={e.id}>{e.passage}</blockquote>
+                        ))}
+                      </details>
+                    )}
                     <p>
                       {selection.title} · Captured revision {selection.version}{" "}
                       · Current revision {selection.liveVersion}
                     </p>
                     <p>
                       {selection.origin} · Source author{" "}
-                      {selection.author || "unavailable"}
+                      {r.people.find((p) => p.id === selection.author)?.name ||
+                        selection.author ||
+                        "unavailable"}
                     </p>
                     <Btn onClick={() => router.open(selection.path)}>
                       Open source

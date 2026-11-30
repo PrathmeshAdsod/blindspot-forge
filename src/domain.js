@@ -322,34 +322,34 @@ export function evaluate(c, claim, status) {
     },
   );
 }
+export function evaluateVersion(id, v, criteria, status) {
+  const cells = criteria.map((c) => ({
+    criterion: c.id,
+    ...evaluate(
+      c,
+      v.claims.find((m) => m.criterion === c.id),
+      status,
+    ),
+  }));
+  const hard = cells.filter((_, i) => criteria[i].strength === "Hard");
+  return {
+    id,
+    name: v.name,
+    version: v.number,
+    cells,
+    feasibility: hard.some((x) => x.state === "Violated")
+      ? "Blocked"
+      : hard.length &&
+          hard.some((x) => x.state === "Satisfied") &&
+          hard.every((x) => ["Satisfied", "Not applicable"].includes(x.state))
+        ? "Feasible"
+        : "Unresolved",
+  };
+}
 export function compare(r, status) {
-  return r.alternatives.map((a) => {
-    const v = latest(a),
-      cells = r.criteria.map((c) => ({
-        criterion: c.id,
-        ...evaluate(
-          c,
-          v.claims.find((m) => m.criterion === c.id),
-          status,
-        ),
-      }));
-    const hard = cells.filter(
-      (x) => getById(r.criteria, x.criterion).strength === "Hard",
-    );
-    return {
-      id: a.id,
-      name: v.name,
-      version: v.number,
-      cells,
-      feasibility: hard.some((x) => x.state === "Violated")
-        ? "Blocked"
-        : hard.length &&
-            hard.some((x) => x.state === "Satisfied") &&
-            hard.every((x) => ["Satisfied", "Not applicable"].includes(x.state))
-          ? "Feasible"
-          : "Unresolved",
-    };
-  });
+  return r.alternatives.map((a) =>
+    evaluateVersion(a.id, latest(a), r.criteria, status),
+  );
 }
 export function start(r, id, at) {
   driver(r, id);

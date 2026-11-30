@@ -109,16 +109,20 @@ function fixtures() {
       space: "99",
       issueType: "88",
     });
-    let r = await call("get", { number });
-    while (r.setup) {
-      await call("seed", {
+    const initial = await call("get", { number });
+    let revision = initial.revision;
+    let remaining = initial.setup.remaining;
+    while (remaining) {
+      const result = await call("seed", {
         number,
-        revision: r.revision,
+        revision,
         request: randomUUID(),
       });
-      r = await call("get", { number });
+      assert.equal(result.remaining, remaining - 1);
+      assert.equal(result.revision, revision + 1);
+      ({ revision, remaining } = result);
     }
-    return r;
+    return call("get", { number });
   }
   async function op(r, a, d = {}) {
     await call(a, {
@@ -294,6 +298,134 @@ test("manual onboarding and one-way review ownership with two authorized princip
   assert.deepEqual(driver.round.missing, []);
   f.block();
   await assert.rejects(f.call("get", { number: 1 }), /Quota/);
+});
+test("round changes use reviewed versions and withhold measures when their evidence changes", async () => {
+  const f = fixtures();
+  let r = await f.seed("launch");
+  r = await f.op(r, "reveal", { incomplete: true });
+  r = await f.op(r, "sampleRevision");
+  r = await f.op(r, "start");
+  assert.equal(r.round.changes, undefined);
+  r = await f.op(r, "assessment", {
+    round: 2,
+    preference: "a2",
+    considered: ["e1"],
+    submitted: true,
+  });
+  r = await f.op(r, "reveal", { incomplete: true });
+  const [change] = r.round.changes;
+  assert.deepEqual(
+    [change.fromRound, change.fromVersion, change.toVersion],
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    [change.fromOutcome, change.toOutcome],
+    ["Blocked", "Feasible"],
+  );
+  assert.deepEqual(change.measures, [
+    { criterion: "c1", before: 82000, after: 73000, unit: "USD", limit: 75000 },
+  ]);
+  const plan = r.evidence.find((e) => e.label.startsWith("Finance revision"));
+  f.files.delete("wiki" + plan.ref);
+  r = await f.call("get", { number: r.number });
+  assert.deepEqual(r.round.changes[0].measures, []);
+  assert.equal(r.round.changes[0].toOutcome, "Unresolved");
+});
+test("assessing a single citation rechecks only that document and still honors access loss", async () => {
+  const f = fixtures();
+  let r = await f.seed("launch");
+  const d = {
+    number: r.number,
+    revision: r.revision,
+    round: 1,
+    considered: ["e2", "e3"],
+    preference: "",
+    submitted: false,
+  };
+  const before = f.counter.reads;
+  await f.call("assessment", { ...d, request: randomUUID() });
+  assert.equal(f.counter.reads - before, 1);
+  r = await f.call("get", { number: r.number });
+  f.files.delete("wiki" + r.evidence.find((e) => e.id === "e2").ref);
+  await assert.rejects(
+    f.call("assessment", { ...d, revision: r.revision, request: randomUUID() }),
+    /visible evidence/,
+  );
+});
+test("a repeated provisioning request reports committed progress and never creates a second issue", async () => {
+  const f = fixtures();
+  const { number } = await f.call("create", {
+    example: "archive",
+    space: "99",
+    issueType: "88",
+    request: randomUUID(),
+  });
+  const r = await f.call("get", { number });
+  const d = { number, revision: r.revision, request: randomUUID() };
+  const result = await f.call("seed", d);
+  assert.deepEqual(await f.call("seed", d), result);
+  assert.equal(result.remaining, r.setup.remaining - 1);
+  assert.equal(f.counter.work, 1);
+});
+test("the evidence inspector rechecks access and limits related excerpts to the selected document revision", async () => {
+  const f = fixtures();
+  const room = await f.seed("launch");
+  const d = { number: room.number, id: "e2" };
+  const before = f.counter.reads;
+  const initial = await f.call("inspectEvidence", d);
+  assert.equal(f.counter.reads - before, 1);
+  assert.deepEqual(
+    initial.related.map((e) => e.id),
+    ["e3"],
+  );
+  const doc = f.files.get("wiki" + initial.selected.ref);
+  doc.version = "2";
+  assert.equal((await f.call("inspectEvidence", d)).selected.status, "Changed");
+  f.files.delete("wiki" + initial.selected.ref);
+  const denied = await f.call("inspectEvidence", d);
+  assert.equal(denied.selected.status, "Unavailable");
+  assert.equal(denied.selected.passage, undefined);
+  assert.deepEqual(denied.related, []);
+  await assert.rejects(
+    f.call("inspectEvidence", d, { ...ctx, account: "outsider" }),
+    /private/,
+  );
+});
+test("the installation Graph cap returns labeled Jira results without spending another Graph call", async () => {
+  const f = fixtures();
+  const { number } = await f.call("create", {
+    question: "Choose a supplier",
+    alternatives: ["A", "B"],
+    request: randomUUID(),
+  });
+  const meter = f.store.meter;
+  f.store.meter = async (kind, ...rest) => {
+    if (kind === "graph")
+      throw Object.assign(Error("Graph allowance exhausted"), {
+        code: "GRAPH_LIMIT",
+      });
+    return meter(kind, ...rest);
+  };
+  f.port.discover = () => assert.fail("No Graph call after quota exhaustion");
+  const result = await f.call("discover", { number, mode: "graph" });
+  assert.equal(result.origin, "Jira REST");
+  assert.match(result.why, /monthly Graph allowance/);
+});
+test("oversized participant lists are rejected before Jira user lookups", async () => {
+  const f = fixtures();
+  f.port.user = () => assert.fail("No Jira lookup for an invalid roster");
+  await assert.rejects(
+    f.call("create", {
+      question: "Choose a supplier",
+      alternatives: ["A", "B"],
+      request: randomUUID(),
+      participants: Array.from({ length: 12 }, (_, i) => ({
+        id: "p" + i,
+        role: "Contributor",
+      })),
+    }),
+    (e) => e.name === "ZodError",
+  );
 });
 test("lost Jira create response reconciles by marker without a second create", async () => {
   const f = fixtures();

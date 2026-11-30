@@ -36,10 +36,13 @@ export async function meter(kind, limit) {
     const row = await load(k),
       n = row?.revision || 0;
     if (n >= limit)
-      throw Error(
-        "The monthly " +
-          kind +
-          " allowance for this installation is exhausted.",
+      throw Object.assign(
+        Error(
+          "The monthly " +
+            kind +
+            " allowance for this installation is exhausted.",
+        ),
+        { code: kind === "graph" ? "GRAPH_LIMIT" : "REQUEST_LIMIT" },
       );
     try {
       await commit([[k, n, { count: n + 1 }]]);
